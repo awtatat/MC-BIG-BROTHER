@@ -25,14 +25,19 @@ LINKS_FILE = os.path.join(DATA_DIR, "links.json")
 STATS_CACHE_FILE = os.path.join(DATA_DIR, "stats_cache.json")
 CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 
-# Стандартные настройки (меняются прямо из Discord через !настройки / !config)
+# Стандартные настройки (управляются из Discord через !настройки / !config)
 DEFAULT_CONFIG = {
-    "role_to_group": {
-        "111111111111111111": "vip",
-        "222222222222222222": "premium",
+    # 1. ИГРА -> DISCORD: группы LuckPerms, которые выдают/снимают роль в Discord (главный источник — сервер MC)
+    "mc_to_discord": {
+        "vip": "111111111111111111",
+        "premium": "222222222222222222",
+    },
+    # 2. DISCORD -> ИГРА: роли Discord (например, бустер/медиа), которые выдают группу в LuckPerms
+    "discord_to_mc": {
+        "333333333333333333": "booster",
     },
     "excluded_top": [],
-    "sync_interval_minutes": 10,
+    "sync_interval_minutes": 5,
     "allow_public_stats": False,
 }
 
@@ -43,7 +48,6 @@ intents = discord.Intents.default()
 intents.members = True          # Для отслеживания изменений ролей
 intents.message_content = True  # Для чтения команд на "!"
 
-# help_command=None отключает встроенный англоязычный !help, чтобы работал наш кастомный !хелп / !help
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 
@@ -66,6 +70,9 @@ def get_config() -> dict:
     cfg = load_json(CONFIG_FILE, {})
     merged = DEFAULT_CONFIG.copy()
     merged.update(cfg)
+    # Миграция старого ключа role_to_group, если он оставался от прошлой версии
+    if "role_to_group" in cfg and "discord_to_mc" not in cfg:
+        merged["discord_to_mc"] = cfg["role_to_group"]
     return merged
 
 
@@ -73,16 +80,32 @@ def save_config(cfg: dict):
     save_json(CONFIG_FILE, cfg)
 
 
-# ==================== RCON И СИНХРОНИЗАЦИЯ РОЛЕЙ ====================
+# ==================== RCON И ГИБРИДНАЯ СИНХРОНИЗАЦИЯ ====================
 
-def send_rcon(command: str):
-    """Отправляет команду в консоль сервера Minecraft через RCON."""
+def send_rcon(command: str) -> str:
+    """Отправляет команду в консоль сервера Minecraft через RCON и возвращает ответ."""
     try:
         with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
             resp = mcr.command(command)
             print(f"[RCON] {command} -> {resp}", flush=True)
+            return resp
     except Exception as e:
         print(f"[RCON Ошибка] Не удалось выполнить '{command}': {e}", flush=True)
+        return ""
+
+
+def get_papi_value(nickname: str, placeholder: str) -> str | None:
+    """Запрашивает плейсхолдер через RCON (/papi parse)."""
+    try:
+        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
+            resp = mcr.command(f"papi parse {nickname} {placeholder}")
+            clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
+            if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
+                return None
+            return clean_resp
+    except Exception as e:
+        print(f"[RCON Ошибка PAPI] {placeholder} для {nickname}: {e}", flush=True)
+        return None
 
 
 def send_mc_code(nickname: str, code: str) -> bool:
@@ -100,52 +123,89 @@ def send_mc_code(nickname: str, code: str) -> bool:
         ],
         ensure_ascii=False,
     )
-    try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            resp = mcr.command(f"tellraw {nickname} {tellraw_json}")
-            if "No player was found" in resp or "не найден" in resp.lower():
-                return False
-            return True
-    except Exception as e:
-        print(f"[RCON Ошибка] Не удалось отправить код игроку {nickname}: {e}", flush=True)
+    resp = send_rcon(f"tellraw {nickname} {tellraw_json}")
+    if not resp or "No player was found" in resp or "не найден" in resp.lower():
         return False
+    return True
 
 
-def sync_member_roles(member: discord.Member, mc_nick: str):
-    """Синхронизирует все роли участника с группами LuckPerms."""
+def sync_discord_to_mc(member: discord.Member, mc_nick: str):
+    """Направление 1 (Discord -> Игра): выдает/снимает группы в MC по ролям в Discord."""
     cfg = get_config()
-    role_map = cfg.get("role_to_group", {})
+    d2m = cfg.get("discord_to_mc", {})
     member_role_ids = {str(role.id) for role in member.roles}
-    for role_id_str, lp_group in role_map.items():
+    for role_id_str, lp_group in d2m.items():
         if role_id_str in member_role_ids:
             send_rcon(f"lp user {mc_nick} parent add {lp_group}")
         else:
             send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
 
 
-def remove_all_groups(mc_nick: str):
-    """Снимает все синхронизируемые группы при отвязке аккаунта."""
+async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
+    """Направление 2 (Игра -> Discord): проверяет группы игрока в LuckPerms и обновляет роли в Discord."""
     cfg = get_config()
-    role_map = cfg.get("role_to_group", {})
-    for lp_group in set(role_map.values()):
+    m2d = cfg.get("mc_to_discord", {})
+    if not m2d:
+        return
+
+    # Проверяем каждую группу из m2d через плейсхолдер %luckperms_in_group_<группа>%
+    roles_to_add = []
+    roles_to_remove = []
+
+    for lp_group, role_id_str in m2d.items():
+        if not str(role_id_str).isdigit():
+            continue
+        role_obj = member.guild.get_role(int(role_id_str))
+        if not role_obj:
+            continue
+
+        in_group_raw = get_papi_value(mc_nick, f"%luckperms_in_group_{lp_group}%")
+        if in_group_raw is None:
+            # Если сервер не ответил или игрок оффлайн без кэша — не трогаем роли, чтобы случайно не снять
+            continue
+
+        is_in_group = in_group_raw.lower() in ("yes", "true", "да", "1")
+        has_role = role_obj in member.roles
+
+        if is_in_group and not has_role:
+            roles_to_add.append(role_obj)
+        elif not is_in_group and has_role:
+            roles_to_remove.append(role_obj)
+
+    try:
+        if roles_to_add:
+            await member.add_roles(*roles_to_add, reason="Синхронизация привилегий из Minecraft (LuckPerms)")
+        if roles_to_remove:
+            await member.remove_roles(*roles_to_remove, reason="Снятие привилегии в Minecraft (LuckPerms)")
+    except discord.Forbidden:
+        print(f"[Discord Ошибка] Нет прав на выдачу/снятие ролей у {member.display_name} (поднимите роль бота выше!).", flush=True)
+    except Exception as e:
+        print(f"[Discord Ошибка] При обновлении ролей {member.display_name}: {e}", flush=True)
+
+
+async def cleanup_on_unlink(member: discord.Member | None, mc_nick: str):
+    """При отвязке аккаунта снимает выданные обеими сторонами роли и группы."""
+    cfg = get_config()
+    # 1. Снимаем в MC группы, которые выдавались за роли Discord
+    for lp_group in set(cfg.get("discord_to_mc", {}).values()):
         send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
+
+    # 2. Снимаем в Discord роли, которые выдавались за группы MC
+    if member:
+        roles_to_remove = []
+        for role_id_str in cfg.get("mc_to_discord", {}).values():
+            if str(role_id_str).isdigit():
+                role_obj = member.guild.get_role(int(role_id_str))
+                if role_obj and role_obj in member.roles:
+                    roles_to_remove.append(role_obj)
+        if roles_to_remove:
+            try:
+                await member.remove_roles(*roles_to_remove, reason="Отвязка аккаунта Minecraft")
+            except Exception as e:
+                print(f"[Discord Ошибка] Не удалось снять роли при отвязке: {e}", flush=True)
 
 
 # ==================== СБОР И КЭШИРОВАНИЕ СТАТИСТИКИ ====================
-
-def get_papi_value(nickname: str, placeholder: str) -> str | None:
-    """Запрашивает плейсхолдер через RCON (/papi parse)."""
-    try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            resp = mcr.command(f"papi parse {nickname} {placeholder}")
-            clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
-            if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
-                return None
-            return clean_resp
-    except Exception as e:
-        print(f"[RCON Ошибка PAPI] {placeholder} для {nickname}: {e}", flush=True)
-        return None
-
 
 def format_seconds(seconds: int) -> str:
     """Переводит секунды в удобный формат (например, 14ч 25м)."""
@@ -187,15 +247,24 @@ def fetch_and_cache_stats(user_id: str, mc_nick: str) -> dict:
     return user_stats
 
 
-@tasks.loop(minutes=10)
-async def background_stats_sync():
-    """Периодически обновляет статистику всех привязанных игроков в фоне."""
+@tasks.loop(minutes=5)
+async def background_sync_loop():
+    """Периодически обновляет статистику и проверяет привилегии Игра -> Discord."""
     cfg = get_config()
     excluded_ids = set(cfg.get("excluded_top", []))
     links = load_json(LINKS_FILE, {})
+
     for uid, mc_nick in links.items():
+        # Обновляем статистику (если не в списке исключенных из топа)
         if uid not in excluded_ids:
             fetch_and_cache_stats(uid, mc_nick)
+
+        # Синхронизируем привилегии Игра -> Discord на всех серверах, где есть участник
+        if uid.isdigit():
+            for guild in bot.guilds:
+                member = guild.get_member(int(uid))
+                if member:
+                    await sync_mc_to_discord(member, mc_nick)
 
 
 # ==================== СОБЫТИЯ БОТА ====================
@@ -204,15 +273,16 @@ async def background_stats_sync():
 async def on_ready():
     await bot.tree.sync()
     cfg = get_config()
-    interval = max(1, int(cfg.get("sync_interval_minutes", 10)))
-    background_stats_sync.change_interval(minutes=interval)
-    if not background_stats_sync.is_running():
-        background_stats_sync.start()
-    print(f"Бот {bot.user} запущен! Привязка на '/', остальные команды на '!'", flush=True)
+    interval = max(1, int(cfg.get("sync_interval_minutes", 5)))
+    background_sync_loop.change_interval(minutes=interval)
+    if not background_sync_loop.is_running():
+        background_sync_loop.start()
+    print(f"Бот {bot.user} запущен! Гибридная синхронизация активна.", flush=True)
 
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
+    """Реагирует ТОЛЬКО на изменение ролей из списка discord_to_mc (исключает конфликты)."""
     if before.roles == after.roles:
         return
 
@@ -222,11 +292,11 @@ async def on_member_update(before: discord.Member, after: discord.Member):
         return
 
     cfg = get_config()
-    role_map = cfg.get("role_to_group", {})
+    d2m = cfg.get("discord_to_mc", {})
     before_ids = {str(r.id) for r in before.roles}
     after_ids = {str(r.id) for r in after.roles}
 
-    for role_id_str, lp_group in role_map.items():
+    for role_id_str, lp_group in d2m.items():
         if role_id_str not in before_ids and role_id_str in after_ids:
             send_rcon(f"lp user {mc_nick} parent add {lp_group}")
         elif role_id_str in before_ids and role_id_str not in after_ids:
@@ -266,7 +336,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
             description=(
                 "Привязка связывает ваш профиль **Discord** и игровой ник **Minecraft**.\n\n"
                 "**Зачем это нужно:**\n"
-                "• 🎖️ **Автовыдача привилегий:** роли из Discord (например, VIP, бустер или донат-роли) автоматически выдаются вам на сервере.\n"
+                "• 🎖️ **Синхронизация ролей и доната:** привилегии с сервера автоматически выдаются в Discord, а специальные роли Discord (например, бустер) дают бонусы в игре.\n"
                 "• 📊 **Личная статистика:** вы сможете смотреть свои убийства, смерти, K/D и наигранное время командой `!я`.\n"
                 "• 🏆 **Участие в топах:** ваш прогресс попадает в общую таблицу лидеров `!топ`."
             ),
@@ -297,14 +367,10 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
 
     command_details = {
         "я": (
-            "👤 Команда `!я` (алиасы: `!z`, `!me`)",
+            "👤 Команда `!я`",
             "Показывает вашу личную карточку игрока: игровой ранг, наигранное время, количество убийств, смертей, K/D и ваши роли в Discord.\n\n"
             "**Использование:** `!я`\n"
             "**Примечание:** По умолчанию чужую статистику смотреть нельзя (если админ не включил публичный режим).",
-        ),
-        "z": (
-            "👤 Команда `!z` (она же `!я`)",
-            "Быстрый псевдоним команды `!я` для просмотра вашей личной статистики.\n\n**Использование:** `!z`",
         ),
         "топ": (
             "🏆 Команда `!топ` (алиас: `!top`)",
@@ -322,18 +388,20 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
         ),
         "unlink": (
             "🔓 Команда `!unlink` (алиас: `!отвязать`)",
-            "Отвязывает ваш ник Minecraft от аккаунта Discord. При этом синхронизируемые привилегии на сервере снимаются, а профиль убирается из топа.\n\n"
+            "Отвязывает ваш ник Minecraft от аккаунта Discord. При этом синхронизируемые роли и привилегии снимаются, а профиль убирается из топа.\n\n"
             "**Использование:** `!unlink`",
         ),
         "настройки": (
             "⚙️ Админ-команда `!настройки` (алиас: `!config`)",
-            "Позволяет администраторам прямо из чата настраивать связки ролей, исключения из топа и параметры бота.\n\n"
+            "Управление гибридной синхронизацией ролей, исключениями из топа и параметрами бота.\n\n"
             "**Подкоманды:**\n"
             "• `!настройки` — показать текущие настройки\n"
-            "• `!настройки роль @Роль группа` — связать роль Discord с группой LuckPerms\n"
-            "• `!настройки убрать_роль @Роль` — удалить связку роли\n"
+            "• `!настройки из_игры <группа_LP> @Роль` — группа в MC выдает роль в Discord (главный — MC)\n"
+            "• `!настройки убрать_из_игры <группа_LP>` — удалить связку Игра → Discord\n"
+            "• `!настройки из_дс @Роль <группа_LP>` — роль Discord выдает группу в MC (главный — Discord)\n"
+            "• `!настройки убрать_из_дс @Роль` — удалить связку Discord → Игра\n"
             "• `!настройки топ_исключить @Игрок` — скрыть/вернуть игрока в `!топ`\n"
-            "• `!настройки интервал <минуты>` — частота фонового обновления статистики\n"
+            "• `!настройки интервал <минуты>` — частота фоновой проверки ролей и статистики\n"
             "• `!настройки чужая_стата <вкл/выкл>` — разрешить или запретить `!я @Игрок`",
         ),
     }
@@ -366,7 +434,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
     embed.add_field(
         name="📊 Статистика и рейтинги",
         value=(
-            "• `!я` / `!z` — ваша личная статистика, ранг и роли\n"
+            "• `!я` — ваша личная статистика, ранг и роли\n"
             "• `!топ [киллы | смерти | кд | время]` — таблица лидеров сервера"
         ),
         inline=False,
@@ -375,7 +443,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
         embed.add_field(
             name="🛠️ Для администраторов",
             value=(
-                "• `!настройки` (или `!config`) — управление связками ролей, исключениями из топа и параметрами бота\n"
+                "• `!настройки` (или `!config`) — управление гибридными связками ролей и параметрами бота\n"
                 "• `!хелп настройки` — подробный список всех админ-команд"
             ),
             inline=False,
@@ -386,7 +454,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
 
 # ==================== СКРЫТАЯ ПРИВЯЗКА ЧЕРЕЗ СЛЭШ (/link и /verify) ====================
 
-def process_verify_logic(user: discord.User | discord.Member, code: str) -> tuple[bool, str]:
+async def process_verify_logic(user: discord.User | discord.Member, code: str) -> tuple[bool, str]:
     """Общая логика проверки кода для /verify и !verify."""
     user_id = str(user.id)
     pending = pending_links.get(user_id)
@@ -409,10 +477,11 @@ def process_verify_logic(user: discord.User | discord.Member, code: str) -> tupl
     save_json(LINKS_FILE, links)
 
     if isinstance(user, discord.Member):
-        sync_member_roles(user, nickname)
+        sync_discord_to_mc(user, nickname)
+        await sync_mc_to_discord(user, nickname)
     fetch_and_cache_stats(user_id, nickname)
 
-    return True, f"✅ Аккаунт **`{nickname}`** успешно подтвержден и привязан! Ваши роли синхронизированы."
+    return True, f"✅ Аккаунт **`{nickname}`** успешно подтвержден и привязан! Ваши роли и привилегии синхронизированы."
 
 
 @bot.tree.command(name="link", description="Шаг 1: Запросить код подтверждения в игру (видно только вам)")
@@ -466,15 +535,15 @@ async def slash_link_account(interaction: discord.Interaction, nickname: str):
 @app_commands.describe(code="6-значный код, который пришел вам в игре")
 async def slash_verify_account(interaction: discord.Interaction, code: str):
     await interaction.response.defer(ephemeral=True)
-    _, msg = process_verify_logic(interaction.user, code)
+    _, msg = await process_verify_logic(interaction.user, code)
     await interaction.followup.send(msg, ephemeral=True)
 
 
 @bot.command(name="verify", aliases=["код", "подтвердить"])
 async def prefix_verify_account(ctx: commands.Context, code: str):
-    """Текстовый дубль подтверждения кода (!verify <код>) на случай, если игрок ввел его через '!'."""
+    """Текстовый дубль подтверждения кода (!verify <код>)."""
     async with ctx.typing():
-        _, msg = process_verify_logic(ctx.author, code)
+        _, msg = await process_verify_logic(ctx.author, code)
     await ctx.reply(msg, mention_author=False)
 
 
@@ -494,7 +563,8 @@ async def unlink_account(ctx: commands.Context):
 
     save_json(LINKS_FILE, links)
     async with ctx.typing():
-        remove_all_groups(mc_nick)
+        member = ctx.author if isinstance(ctx.author, discord.Member) else None
+        await cleanup_on_unlink(member, mc_nick)
 
     cache = load_json(STATS_CACHE_FILE, {})
     if user_id in cache:
@@ -502,12 +572,12 @@ async def unlink_account(ctx: commands.Context):
         save_json(STATS_CACHE_FILE, cache)
 
     await ctx.reply(
-        f"🔓 Ник **`{mc_nick}`** отвязан от вашего аккаунта. Синхронизируемые роли на сервере сняты.",
+        f"🔓 Ник **`{mc_nick}`** отвязан от вашего аккаунта. Синхронизируемые роли и группы сняты.",
         mention_author=False,
     )
 
 
-# ==================== СТАТИСТИКА (!я / !z) И ТОП (!топ / !top) ====================
+# ==================== СТАТИСТИКА (!я, скрытый алиас !z) И ТОП (!топ / !top) ====================
 
 @bot.command(name="я", aliases=["Я", "z", "Z", "me"])
 async def my_profile(ctx: commands.Context, member: discord.Member = None):
@@ -537,6 +607,10 @@ async def my_profile(ctx: commands.Context, member: discord.Member = None):
         return
 
     async with ctx.typing():
+        # Заодно актуализируем роли Игра -> Discord при запросе профиля
+        if isinstance(target, discord.Member):
+            await sync_mc_to_discord(target, mc_nick)
+
         stats = fetch_and_cache_stats(user_id, mc_nick)
         kills = stats["kills"]
         deaths = stats["deaths"]
@@ -650,60 +724,110 @@ async def leaderboard(ctx: commands.Context, category: str = "киллы"):
 @bot.group(name="настройки", aliases=["config", "settings"], invoke_without_command=True)
 @commands.has_permissions(administrator=True)
 async def admin_settings(ctx: commands.Context):
-    """Показывает текущие настройки бота (только для администраторов)."""
+    """Показывает текущие настройки гибридной синхронизации и бота."""
     cfg = get_config()
-    role_map = cfg.get("role_to_group", {})
+    m2d = cfg.get("mc_to_discord", {})
+    d2m = cfg.get("discord_to_mc", {})
     excluded = cfg.get("excluded_top", [])
-    interval = cfg.get("sync_interval_minutes", 10)
+    interval = cfg.get("sync_interval_minutes", 5)
     public_stats = "Включен" if cfg.get("allow_public_stats", False) else "Выключен"
 
-    role_lines = []
-    for rid, grp in role_map.items():
-        role_obj = ctx.guild.get_role(int(rid)) if ctx.guild and rid.isdigit() else None
+    m2d_lines = []
+    for grp, rid in m2d.items():
+        role_obj = ctx.guild.get_role(int(rid)) if ctx.guild and str(rid).isdigit() else None
         role_display = role_obj.mention if role_obj else f"`ID:{rid}`"
-        role_lines.append(f"• {role_display} → группа `{grp}`")
-    roles_str = "\n".join(role_lines) if role_lines else "Не настроены"
+        m2d_lines.append(f"• Группа `{grp}` → {role_display}")
+    m2d_str = "\n".join(m2d_lines) if m2d_lines else "Не настроены"
+
+    d2m_lines = []
+    for rid, grp in d2m.items():
+        role_obj = ctx.guild.get_role(int(rid)) if ctx.guild and str(rid).isdigit() else None
+        role_display = role_obj.mention if role_obj else f"`ID:{rid}`"
+        d2m_lines.append(f"• {role_display} → группа `{grp}`")
+    d2m_str = "\n".join(d2m_lines) if d2m_lines else "Не настроены"
 
     excl_lines = [f"<@{uid}>" for uid in excluded]
     excl_str = ", ".join(excl_lines) if excl_lines else "Никто не исключен"
 
     embed = discord.Embed(
-        title="⚙️ Текущие настройки бота",
+        title="⚙️ Настройки гибридного бота",
         color=discord.Color.orange(),
     )
-    embed.add_field(name="🎭 Связки ролей (Discord → LuckPerms)", value=roles_str, inline=False)
+    embed.add_field(name="🎮 Игра → Discord (Донат, главный — MC)", value=m2d_str, inline=False)
+    embed.add_field(name="💬 Discord → Игра (Бустеры/Роли, главный — DS)", value=d2m_str, inline=False)
     embed.add_field(name="🚫 Исключены из !топ", value=excl_str, inline=False)
-    embed.add_field(name="⏱️ Интервал обновления топа", value=f"Каждые **{interval}** мин.", inline=True)
+    embed.add_field(name="⏱️ Интервал фоновой проверки", value=f"Каждые **{interval}** мин.", inline=True)
     embed.add_field(name="👁️ Просмотр чужой статистики", value=f"**{public_stats}**", inline=True)
     embed.set_footer(text="Подсказка по изменению параметров: !хелп настройки")
 
     await ctx.reply(embed=embed, mention_author=False)
 
 
-@admin_settings.command(name="роль", aliases=["role"])
+@admin_settings.command(name="из_игры", aliases=["from_mc", "mc2ds"])
 @commands.has_permissions(administrator=True)
-async def set_role_link(ctx: commands.Context, role: discord.Role, lp_group: str):
-    """Связать роль Discord с группой LuckPerms: !настройки роль @VIP vip"""
+async def set_mc_to_ds(ctx: commands.Context, lp_group: str, role: discord.Role):
+    """Группа LuckPerms выдает роль в Discord: !настройки из_игры vip @VIP"""
+    grp = lp_group.strip().lower()
     cfg = get_config()
-    cfg["role_to_group"][str(role.id)] = lp_group.strip()
+    if str(role.id) in cfg.get("discord_to_mc", {}):
+        await ctx.reply(
+            f"⚠️ Роль {role.mention} уже привязана в обратную сторону (`Discord → Игра`). Удалите её оттуда во избежание конфликта!",
+            mention_author=False,
+        )
+        return
+    cfg["mc_to_discord"][grp] = str(role.id)
     save_config(cfg)
     await ctx.reply(
-        f"✅ Связка сохранена: роль {role.mention} теперь выдает группу **`{lp_group.strip()}`** в LuckPerms.",
+        f"✅ Сохранено (Игра → Discord): группа **`{grp}`** в LuckPerms теперь выдает роль {role.mention}.",
         mention_author=False,
     )
 
 
-@admin_settings.command(name="убрать_роль", aliases=["delrole", "remove_role"])
+@admin_settings.command(name="убрать_из_игры", aliases=["del_mc", "remove_mc"])
 @commands.has_permissions(administrator=True)
-async def remove_role_link(ctx: commands.Context, role: discord.Role):
-    """Удалить связку роли: !настройки убрать_роль @VIP"""
+async def remove_mc_to_ds(ctx: commands.Context, lp_group: str):
+    """Удалить связку Игра -> Discord: !настройки убрать_из_игры vip"""
+    grp = lp_group.strip().lower()
     cfg = get_config()
-    if str(role.id) in cfg["role_to_group"]:
-        del cfg["role_to_group"][str(role.id)]
+    if grp in cfg.get("mc_to_discord", {}):
+        del cfg["mc_to_discord"][grp]
         save_config(cfg)
-        await ctx.reply(f"🗑️ Связка для роли {role.mention} удалена.", mention_author=False)
+        await ctx.reply(f"🗑️ Связка `Игра → Discord` для группы **`{grp}`** удалена.", mention_author=False)
     else:
-        await ctx.reply(f"❌ Роль {role.mention} не найдена в списке связок.", mention_author=False)
+        await ctx.reply(f"❌ Группа **`{grp}`** не найдена в списке `Игра → Discord`.", mention_author=False)
+
+
+@admin_settings.command(name="из_дс", aliases=["from_ds", "ds2mc", "роль"])
+@commands.has_permissions(administrator=True)
+async def set_ds_to_mc(ctx: commands.Context, role: discord.Role, lp_group: str):
+    """Роль Discord выдает группу в LuckPerms: !настройки из_дс @Бустер booster"""
+    grp = lp_group.strip().lower()
+    cfg = get_config()
+    if grp in cfg.get("mc_to_discord", {}):
+        await ctx.reply(
+            f"⚠️ Группа **`{grp}`** уже привязана в обратную сторону (`Игра → Discord`). Удалите её оттуда во избежание конфликта!",
+            mention_author=False,
+        )
+        return
+    cfg["discord_to_mc"][str(role.id)] = grp
+    save_config(cfg)
+    await ctx.reply(
+        f"✅ Сохранено (Discord → Игра): роль {role.mention} теперь выдает группу **`{grp}`** в LuckPerms.",
+        mention_author=False,
+    )
+
+
+@admin_settings.command(name="убрать_из_дс", aliases=["del_ds", "remove_ds", "убрать_роль"])
+@commands.has_permissions(administrator=True)
+async def remove_ds_to_mc(ctx: commands.Context, role: discord.Role):
+    """Удалить связку Discord -> Игра: !настройки убрать_из_дс @Бустер"""
+    cfg = get_config()
+    if str(role.id) in cfg.get("discord_to_mc", {}):
+        del cfg["discord_to_mc"][str(role.id)]
+        save_config(cfg)
+        await ctx.reply(f"🗑️ Связка `Discord → Игра` для роли {role.mention} удалена.", mention_author=False)
+    else:
+        await ctx.reply(f"❌ Роль {role.mention} не найдена в списке `Discord → Игра`.", mention_author=False)
 
 
 @admin_settings.command(name="топ_исключить", aliases=["exclude", "top_exclude"])
@@ -725,15 +849,15 @@ async def toggle_top_exclude(ctx: commands.Context, member: discord.Member):
 @admin_settings.command(name="интервал", aliases=["interval"])
 @commands.has_permissions(administrator=True)
 async def set_sync_interval(ctx: commands.Context, minutes: int):
-    """Изменить интервал фонового обновления статистики (в минутах): !настройки интервал 15"""
+    """Изменить интервал фоновой проверки ролей и статистики (в минутах): !настройки интервал 5"""
     if minutes < 1 or minutes > 1440:
         await ctx.reply("❌ Укажите число от `1` до `1440` минут.", mention_author=False)
         return
     cfg = get_config()
     cfg["sync_interval_minutes"] = minutes
     save_config(cfg)
-    background_stats_sync.change_interval(minutes=minutes)
-    await ctx.reply(f"✅ Интервал обновления статистики изменен на **{minutes} мин.**", mention_author=False)
+    background_sync_loop.change_interval(minutes=minutes)
+    await ctx.reply(f"✅ Интервал фоновой синхронизации изменен на **{minutes} мин.**", mention_author=False)
 
 
 @admin_settings.command(name="чужая_стата", aliases=["public_stats"])
