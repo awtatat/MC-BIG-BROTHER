@@ -1,3 +1,4 @@
+import asyncio
 import json
 import os
 import random
@@ -80,36 +81,57 @@ def save_config(cfg: dict):
     save_json(CONFIG_FILE, cfg)
 
 
-# ==================== RCON И ГИБРИДНАЯ СИНХРОНИЗАЦИЯ ====================
+# ==================== ОПТИМИЗИРОВАННЫЙ RCON (ПАКЕТНЫЕ ЗАПРОСЫ) ====================
 
-def send_rcon(command: str) -> tuple[bool, str]:
-    """Отправляет команду в консоль сервера Minecraft через RCON. Возвращает (успех_соединения, ответ)."""
+def run_rcon_batch(commands_list: list[str]) -> list[tuple[bool, str]]:
+    """
+    Выполняет список команд в рамках ОДНОГО RCON-подключения.
+    Защищено от падения всего цикла: ошибка на одной команде не прерывает остальные.
+    """
+    if not commands_list:
+        return []
+
+    results = []
     try:
         with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            resp = mcr.command(command)
-            print(f"[RCON] {command} -> {resp!r}", flush=True)
-            return True, (resp or "")
+            for cmd in commands_list:
+                try:
+                    resp = mcr.command(cmd)
+                    print(f"[RCON] {cmd} -> {resp!r}", flush=True)
+                    results.append((True, resp or ""))
+                except Exception as cmd_err:
+                    print(f"[RCON Ошибка команды] '{cmd}': {cmd_err}", flush=True)
+                    results.append((False, ""))
+    except Exception as conn_err:
+        print(f"[RCON Ошибка подключения] {conn_err}", flush=True)
+        # Дозаполняем оставшиеся команды статусом False, если соединение оборвалось
+        while len(results) < len(commands_list):
+            results.append((False, ""))
+
+    return results
+
+
+def send_rcon(command: str) -> tuple[bool, str]:
+    """Одиночный запрос через общий пакетный обработчик."""
+    res = run_rcon_batch([command])
+    return res[0] if res else (False, "")
+
+
+def parse_papi_with_mcr(mcr: MCRcon, nickname: str, placeholder: str) -> str | None:
+    """Выполняет papi parse внутри уже открытого соединения MCRcon."""
+    try:
+        resp = mcr.command(f"papi parse {nickname} {placeholder}")
+        clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp or "").strip()
+        if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
+            return None
+        return clean_resp
     except Exception as e:
-        print(f"[RCON Ошибка] Не удалось выполнить '{command}': {e}", flush=True)
-        return False, ""
-
-
-def get_papi_value(nickname: str, placeholder: str) -> str | None:
-    """Запрашивает плейсхолдер через RCON (/papi parse)."""
-    ok, resp = send_rcon(f"papi parse {nickname} {placeholder}")
-    if not ok:
+        print(f"[RCON Ошибка PAPI] {placeholder} для {nickname}: {e}", flush=True)
         return None
-    clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
-    if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
-        return None
-    return clean_resp
 
 
 def send_mc_code(nickname: str, code: str) -> tuple[bool, str]:
-    """
-    Отправляет игроку личный код подтверждения в чат игры через /tellraw.
-    Возвращает (успех, сырой_ответ_сервера).
-    """
+    """Отправляет игроку личный код подтверждения в чат игры через /tellraw."""
     tellraw_json = json.dumps(
         [
             {"text": "\n[Discord] ", "color": "blue", "bold": True},
@@ -125,7 +147,6 @@ def send_mc_code(nickname: str, code: str) -> tuple[bool, str]:
     if not ok:
         return False, "RCON connection failed"
 
-    # Убираем цветовые коды (§c и т.д.) перед проверкой ответа
     clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
     resp_lower = clean_resp.lower()
 
@@ -144,41 +165,134 @@ def send_mc_code(nickname: str, code: str) -> tuple[bool, str]:
 
 
 def sync_discord_to_mc(member: discord.Member, mc_nick: str):
-    """Направление 1 (Discord -> Игра): выдает/снимает группы в MC по ролям в Discord."""
+    """Направление 1 (Discord -> Игра): выдает/снимает группы в MC одним RCON-соединением."""
     cfg = get_config()
     d2m = cfg.get("discord_to_mc", {})
+    if not d2m:
+        return
+
     member_role_ids = {str(role.id) for role in member.roles}
+    cmds = []
     for role_id_str, lp_group in d2m.items():
         if role_id_str in member_role_ids:
-            send_rcon(f"lp user {mc_nick} parent add {lp_group}")
+            cmds.append(f"lp user {mc_nick} parent add {lp_group}")
         else:
-            send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
+            cmds.append(f"lp user {mc_nick} parent remove {lp_group}")
+
+    run_rcon_batch(cmds)
 
 
-async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
-    """Направление 2 (Игра -> Discord): проверяет группы игрока в LuckPerms и обновляет роли в Discord."""
-    cfg = get_config()
-    m2d = cfg.get("mc_to_discord", {})
-    if not m2d:
+def query_single_player_sync(uid: str, mc_nick: str, m2d_groups: list[str], update_stats: bool) -> tuple[dict | None, dict[str, bool]]:
+    """
+    Синхронно собирает статистику и статусы групп ОДНОГО игрока за ОДНО RCON-подключение.
+    Возвращает (обновленная_стата_или_None, {группа_LP: состоит_ли}).
+    """
+    stats_result = None
+    group_states: dict[str, bool] = {}
+
+    try:
+        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
+            if update_stats:
+                # Запрашиваем все 4 показателя статистики одной короткой строкой papi parse
+                combo_placeholder = "%statistic_player_kills%|%statistic_deaths%|%statistic_seconds_played%|%luckperms_primary_group_name%"
+                raw_combo = parse_papi_with_mcr(mcr, mc_nick, combo_placeholder)
+                if raw_combo and "|" in raw_combo:
+                    parts = raw_combo.split("|")
+                    if len(parts) == 4:
+                        stats_result = {
+                            "kills": int(parts[0]) if parts[0].isdigit() else None,
+                            "deaths": int(parts[1]) if parts[1].isdigit() else None,
+                            "seconds": int(parts[2]) if parts[2].isdigit() else None,
+                            "rank": parts[3] if parts[3] and not parts[3].startswith("%") else None,
+                        }
+
+            # Проверяем группы LuckPerms для направления Игра -> Discord
+            for grp in m2d_groups:
+                in_grp_raw = parse_papi_with_mcr(mcr, mc_nick, f"%luckperms_in_group_{grp}%")
+                if in_grp_raw is not None:
+                    group_states[grp] = in_grp_raw.lower() in ("yes", "true", "да", "1")
+    except Exception as e:
+        print(f"[RCON Ошибка опроса игрока {mc_nick}] {e}", flush=True)
+
+    return stats_result, group_states
+
+
+def query_all_players_sync(links: dict, excluded_ids: set, m2d_groups: list[str]) -> tuple[dict, dict[str, dict[str, bool]]]:
+    """
+    Фоновый опрос ВСЕХ привязанных игроков в рамках ОДНОГО общего RCON-подключения.
+    Выполняется в отдельном потоке (asyncio.to_thread), чтобы не блокировать команды бота.
+    """
+    cache = load_json(STATS_CACHE_FILE, {})
+    all_group_states: dict[str, dict[str, bool]] = {}
+
+    if not links:
+        return cache, all_group_states
+
+    try:
+        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
+            for uid, mc_nick in links.items():
+                try:
+                    # 1. Статистика (если игрок не исключен из топа)
+                    if uid not in excluded_ids:
+                        user_stats = cache.get(uid, {
+                            "nick": mc_nick,
+                            "kills": 0,
+                            "deaths": 0,
+                            "seconds": 0,
+                            "rank": "Игрок",
+                        })
+                        user_stats["nick"] = mc_nick
+
+                        combo_placeholder = "%statistic_player_kills%|%statistic_deaths%|%statistic_seconds_played%|%luckperms_primary_group_name%"
+                        raw_combo = parse_papi_with_mcr(mcr, mc_nick, combo_placeholder)
+                        if raw_combo and "|" in raw_combo:
+                            parts = raw_combo.split("|")
+                            if len(parts) == 4:
+                                if parts[0].isdigit():
+                                    user_stats["kills"] = int(parts[0])
+                                if parts[1].isdigit():
+                                    user_stats["deaths"] = int(parts[1])
+                                if parts[2].isdigit():
+                                    user_stats["seconds"] = int(parts[2])
+                                if parts[3] and not parts[3].startswith("%"):
+                                    user_stats["rank"] = parts[3]
+                        cache[uid] = user_stats
+
+                    # 2. Проверка групп LuckPerms (Игра -> Discord)
+                    if m2d_groups:
+                        user_groups: dict[str, bool] = {}
+                        for grp in m2d_groups:
+                            in_grp_raw = parse_papi_with_mcr(mcr, mc_nick, f"%luckperms_in_group_{grp}%")
+                            if in_grp_raw is not None:
+                                user_groups[grp] = in_grp_raw.lower() in ("yes", "true", "да", "1")
+                        all_group_states[uid] = user_groups
+                except Exception as player_err:
+                    print(f"[RCON Ошибка цикла для {mc_nick}] {player_err}", flush=True)
+                    continue
+    except Exception as conn_err:
+        print(f"[RCON Ошибка фонового цикла] {conn_err}", flush=True)
+
+    save_json(STATS_CACHE_FILE, cache)
+    return cache, all_group_states
+
+
+async def apply_discord_roles_from_states(member: discord.Member, group_states: dict[str, bool], m2d_map: dict):
+    """Применяет изменения ролей в Discord на основе полученных статусов из LuckPerms."""
+    if not group_states or not m2d_map:
         return
 
     roles_to_add = []
     roles_to_remove = []
 
-    for lp_group, role_id_str in m2d.items():
-        if not str(role_id_str).isdigit():
+    for lp_group, is_in_group in group_states.items():
+        role_id_str = str(m2d_map.get(lp_group, ""))
+        if not role_id_str.isdigit():
             continue
         role_obj = member.guild.get_role(int(role_id_str))
         if not role_obj:
             continue
 
-        in_group_raw = get_papi_value(mc_nick, f"%luckperms_in_group_{lp_group}%")
-        if in_group_raw is None:
-            continue
-
-        is_in_group = in_group_raw.lower() in ("yes", "true", "да", "1")
         has_role = role_obj in member.roles
-
         if is_in_group and not has_role:
             roles_to_add.append(role_obj)
         elif not is_in_group and has_role:
@@ -195,11 +309,51 @@ async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
         print(f"[Discord Ошибка] При обновлении ролей {member.display_name}: {e}", flush=True)
 
 
+async def fetch_and_sync_single_user(user_id: str, mc_nick: str, member: discord.Member | None = None) -> dict:
+    """Асинхронно обновляет одного игрока (статистика + роли Игра -> Discord) за одно RCON-соединение."""
+    cfg = get_config()
+    m2d_map = cfg.get("mc_to_discord", {})
+    m2d_groups = list(m2d_map.keys()) if member else []
+
+    raw_stats, group_states = await asyncio.to_thread(
+        query_single_player_sync, user_id, mc_nick, m2d_groups, True
+    )
+
+    cache = load_json(STATS_CACHE_FILE, {})
+    user_stats = cache.get(user_id, {
+        "nick": mc_nick,
+        "kills": 0,
+        "deaths": 0,
+        "seconds": 0,
+        "rank": "Игрок",
+    })
+    user_stats["nick"] = mc_nick
+
+    if raw_stats:
+        if raw_stats["kills"] is not None:
+            user_stats["kills"] = raw_stats["kills"]
+        if raw_stats["deaths"] is not None:
+            user_stats["deaths"] = raw_stats["deaths"]
+        if raw_stats["seconds"] is not None:
+            user_stats["seconds"] = raw_stats["seconds"]
+        if raw_stats["rank"] is not None:
+            user_stats["rank"] = raw_stats["rank"]
+
+    cache[user_id] = user_stats
+    save_json(STATS_CACHE_FILE, cache)
+
+    if member and group_states:
+        await apply_discord_roles_from_states(member, group_states, m2d_map)
+
+    return user_stats
+
+
 async def cleanup_on_unlink(member: discord.Member | None, mc_nick: str):
     """При отвязке аккаунта снимает выданные обеими сторонами роли и группы."""
     cfg = get_config()
-    for lp_group in set(cfg.get("discord_to_mc", {}).values()):
-        send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
+    cmds = [f"lp user {mc_nick} parent remove {lp_group}" for lp_group in set(cfg.get("discord_to_mc", {}).values())]
+    if cmds:
+        await asyncio.to_thread(run_rcon_batch, cmds)
 
     if member:
         roles_to_remove = []
@@ -215,8 +369,6 @@ async def cleanup_on_unlink(member: discord.Member | None, mc_nick: str):
                 print(f"[Discord Ошибка] Не удалось снять роли при отвязке: {e}", flush=True)
 
 
-# ==================== СБОР И КЭШИРОВАНИЕ СТАТИСТИКИ ====================
-
 def format_seconds(seconds: int) -> str:
     """Переводит секунды в удобный формат (например, 14ч 25м)."""
     hours = seconds // 3600
@@ -226,53 +378,29 @@ def format_seconds(seconds: int) -> str:
     return f"{minutes}м"
 
 
-def fetch_and_cache_stats(user_id: str, mc_nick: str) -> dict:
-    """Получает свежую статистику по RCON и обновляет локальный кэш для оффлайн-режима."""
-    cache = load_json(STATS_CACHE_FILE, {})
-    user_stats = cache.get(user_id, {
-        "nick": mc_nick,
-        "kills": 0,
-        "deaths": 0,
-        "seconds": 0,
-        "rank": "Игрок",
-    })
-    user_stats["nick"] = mc_nick
-
-    kills_raw = get_papi_value(mc_nick, "%statistic_player_kills%")
-    deaths_raw = get_papi_value(mc_nick, "%statistic_deaths%")
-    seconds_raw = get_papi_value(mc_nick, "%statistic_seconds_played%")
-    rank_raw = get_papi_value(mc_nick, "%luckperms_primary_group_name%")
-
-    if kills_raw and kills_raw.isdigit():
-        user_stats["kills"] = int(kills_raw)
-    if deaths_raw and deaths_raw.isdigit():
-        user_stats["deaths"] = int(deaths_raw)
-    if seconds_raw and seconds_raw.isdigit():
-        user_stats["seconds"] = int(seconds_raw)
-    if rank_raw:
-        user_stats["rank"] = rank_raw
-
-    cache[user_id] = user_stats
-    save_json(STATS_CACHE_FILE, cache)
-    return user_stats
-
-
 @tasks.loop(minutes=5)
 async def background_sync_loop():
-    """Периодически обновляет статистику и проверяет привилегии Игра -> Discord."""
+    """Фоновый цикл: опрашивает ВСЕХ игроков за ОДНО RCON-соединение в отдельном потоке."""
     cfg = get_config()
     excluded_ids = set(cfg.get("excluded_top", []))
+    m2d_map = cfg.get("mc_to_discord", {})
+    m2d_groups = list(m2d_map.keys())
     links = load_json(LINKS_FILE, {})
 
-    for uid, mc_nick in links.items():
-        if uid not in excluded_ids:
-            fetch_and_cache_stats(uid, mc_nick)
+    if not links:
+        return
 
-        if uid.isdigit():
-            for guild in bot.guilds:
-                member = guild.get_member(int(uid))
-                if member:
-                    await sync_mc_to_discord(member, mc_nick)
+    _, all_group_states = await asyncio.to_thread(
+        query_all_players_sync, links, excluded_ids, m2d_groups
+    )
+
+    if all_group_states and m2d_map:
+        for uid, group_states in all_group_states.items():
+            if uid.isdigit():
+                for guild in bot.guilds:
+                    member = guild.get_member(int(uid))
+                    if member:
+                        await apply_discord_roles_from_states(member, group_states, m2d_map)
 
 
 # ==================== СОБЫТИЯ БОТА ====================
@@ -285,7 +413,7 @@ async def on_ready():
     background_sync_loop.change_interval(minutes=interval)
     if not background_sync_loop.is_running():
         background_sync_loop.start()
-    print(f"Бот {bot.user} запущен! Привязка на '/', остальные команды на '!'", flush=True)
+    print(f"Бот {bot.user} запущен! Пакетная RCON-оптимизация активна.", flush=True)
 
 
 @bot.event
@@ -303,11 +431,15 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     before_ids = {str(r.id) for r in before.roles}
     after_ids = {str(r.id) for r in after.roles}
 
+    cmds = []
     for role_id_str, lp_group in d2m.items():
         if role_id_str not in before_ids and role_id_str in after_ids:
-            send_rcon(f"lp user {mc_nick} parent add {lp_group}")
+            cmds.append(f"lp user {mc_nick} parent add {lp_group}")
         elif role_id_str in before_ids and role_id_str not in after_ids:
-            send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
+            cmds.append(f"lp user {mc_nick} parent remove {lp_group}")
+
+    if cmds:
+        await asyncio.to_thread(run_rcon_batch, cmds)
 
 
 @bot.event
@@ -480,7 +612,7 @@ async def slash_link_account(interaction: discord.Interaction, nickname: str):
             return
 
     code = str(random.randint(100000, 999999))
-    is_sent, raw_resp = send_mc_code(nickname, code)
+    is_sent, raw_resp = await asyncio.to_thread(send_mc_code, nickname, code)
 
     if not is_sent:
         await interaction.followup.send(
@@ -541,10 +673,10 @@ async def slash_verify_account(interaction: discord.Interaction, code: str):
     links[user_id] = nickname
     save_json(LINKS_FILE, links)
 
-    if isinstance(interaction.user, discord.Member):
-        sync_discord_to_mc(interaction.user, nickname)
-        await sync_mc_to_discord(interaction.user, nickname)
-    fetch_and_cache_stats(user_id, nickname)
+    member = interaction.user if isinstance(interaction.user, discord.Member) else None
+    if member:
+        await asyncio.to_thread(sync_discord_to_mc, member, nickname)
+    await fetch_and_sync_single_user(user_id, nickname, member)
 
     await interaction.followup.send(
         f"✅ Аккаунт **`{nickname}`** успешно подтвержден и привязан! Ваши роли и привилегии синхронизированы.",
@@ -612,10 +744,9 @@ async def my_profile(ctx: commands.Context, member: discord.Member = None):
         return
 
     async with ctx.typing():
-        if isinstance(target, discord.Member):
-            await sync_mc_to_discord(target, mc_nick)
+        target_member = target if isinstance(target, discord.Member) else None
+        stats = await fetch_and_sync_single_user(user_id, mc_nick, target_member)
 
-        stats = fetch_and_cache_stats(user_id, mc_nick)
         kills = stats["kills"]
         deaths = stats["deaths"]
         kd = round(kills / deaths, 2) if deaths > 0 else float(kills)
@@ -680,7 +811,7 @@ async def leaderboard(ctx: commands.Context, category: str = "киллы"):
     for uid, mc_nick in links.items():
         if uid in excluded_ids:
             continue
-        stats = cache.get(uid) or fetch_and_cache_stats(uid, mc_nick)
+        stats = cache.get(uid) or await fetch_and_sync_single_user(uid, mc_nick, None)
         kills = stats["kills"]
         deaths = stats["deaths"]
         kd = round(kills / deaths, 2) if deaths > 0 else float(kills)
