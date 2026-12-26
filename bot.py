@@ -29,13 +29,12 @@ CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 DEFAULT_CONFIG = {
     # 1. ИГРА -> DISCORD: группы LuckPerms, которые выдают/снимают роль в Discord (главный источник — сервер MC)
     "mc_to_discord": {
-        "vip": "1586184637611511888",
-        "premium": "1586287627185954828",
-        "legend": "1586287684731666544"
+        "vip": "111111111111111111",
+        "premium": "222222222222222222",
     },
     # 2. DISCORD -> ИГРА: роли Discord (например, бустер/медиа), которые выдают группу в LuckPerms
     "discord_to_mc": {
-        "1586288636175847495": "vip+",
+        "333333333333333333": "booster",
     },
     "excluded_top": [],
     "sync_interval_minutes": 5,
@@ -71,7 +70,6 @@ def get_config() -> dict:
     cfg = load_json(CONFIG_FILE, {})
     merged = DEFAULT_CONFIG.copy()
     merged.update(cfg)
-    # Миграция старого ключа role_to_group, если он оставался от прошлой версии
     if "role_to_group" in cfg and "discord_to_mc" not in cfg:
         merged["discord_to_mc"] = cfg["role_to_group"]
     return merged
@@ -83,30 +81,27 @@ def save_config(cfg: dict):
 
 # ==================== RCON И ГИБРИДНАЯ СИНХРОНИЗАЦИЯ ====================
 
-def send_rcon(command: str) -> str:
-    """Отправляет команду в консоль сервера Minecraft через RCON и возвращает ответ."""
+def send_rcon(command: str) -> tuple[bool, str]:
+    """Отправляет команду в консоль сервера Minecraft через RCON. Возвращает (успех_соединения, ответ)."""
     try:
         with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
             resp = mcr.command(command)
-            print(f"[RCON] {command} -> {resp}", flush=True)
-            return resp
+            print(f"[RCON] {command} -> {resp!r}", flush=True)
+            return True, (resp or "")
     except Exception as e:
         print(f"[RCON Ошибка] Не удалось выполнить '{command}': {e}", flush=True)
-        return ""
+        return False, ""
 
 
 def get_papi_value(nickname: str, placeholder: str) -> str | None:
     """Запрашивает плейсхолдер через RCON (/papi parse)."""
-    try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            resp = mcr.command(f"papi parse {nickname} {placeholder}")
-            clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
-            if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
-                return None
-            return clean_resp
-    except Exception as e:
-        print(f"[RCON Ошибка PAPI] {placeholder} для {nickname}: {e}", flush=True)
+    ok, resp = send_rcon(f"papi parse {nickname} {placeholder}")
+    if not ok:
         return None
+    clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
+    if not clean_resp or clean_resp.startswith("%") or "not found" in clean_resp.lower():
+        return None
+    return clean_resp
 
 
 def send_mc_code(nickname: str, code: str) -> bool:
@@ -118,14 +113,25 @@ def send_mc_code(nickname: str, code: str) -> bool:
             {"text": code, "color": "green", "bold": True},
             {"text": "\nВведите в Discord: ", "color": "gray"},
             {"text": f"/verify {code}", "color": "yellow"},
-            {"text": " или ", "color": "gray"},
-            {"text": f"!verify {code}", "color": "yellow"},
             {"text": " (действует 5 мин).\n", "color": "gray"},
         ],
         ensure_ascii=False,
     )
-    resp = send_rcon(f"tellraw {nickname} {tellraw_json}")
-    if not resp or "No player was found" in resp or "не найден" in resp.lower():
+    ok, resp = send_rcon(f"tellraw {nickname} {tellraw_json}")
+    if not ok:
+        return False
+
+    # На Paper/Spigot успешный tellraw возвращает пустую строку "", а ошибка содержит текст вроде "No player was found"
+    resp_lower = resp.lower()
+    error_markers = (
+        "no player was found",
+        "no entity was found",
+        "не найден",
+        "не найдена",
+        "unknown command",
+        "неизвестная команда",
+    )
+    if any(marker in resp_lower for marker in error_markers):
         return False
     return True
 
@@ -149,7 +155,6 @@ async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
     if not m2d:
         return
 
-    # Проверяем каждую группу из m2d через плейсхолдер %luckperms_in_group_<группа>%
     roles_to_add = []
     roles_to_remove = []
 
@@ -162,7 +167,6 @@ async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
 
         in_group_raw = get_papi_value(mc_nick, f"%luckperms_in_group_{lp_group}%")
         if in_group_raw is None:
-            # Если сервер не ответил или игрок оффлайн без кэша — не трогаем роли, чтобы случайно не снять
             continue
 
         is_in_group = in_group_raw.lower() in ("yes", "true", "да", "1")
@@ -187,11 +191,9 @@ async def sync_mc_to_discord(member: discord.Member, mc_nick: str):
 async def cleanup_on_unlink(member: discord.Member | None, mc_nick: str):
     """При отвязке аккаунта снимает выданные обеими сторонами роли и группы."""
     cfg = get_config()
-    # 1. Снимаем в MC группы, которые выдавались за роли Discord
     for lp_group in set(cfg.get("discord_to_mc", {}).values()):
         send_rcon(f"lp user {mc_nick} parent remove {lp_group}")
 
-    # 2. Снимаем в Discord роли, которые выдавались за группы MC
     if member:
         roles_to_remove = []
         for role_id_str in cfg.get("mc_to_discord", {}).values():
@@ -256,11 +258,9 @@ async def background_sync_loop():
     links = load_json(LINKS_FILE, {})
 
     for uid, mc_nick in links.items():
-        # Обновляем статистику (если не в списке исключенных из топа)
         if uid not in excluded_ids:
             fetch_and_cache_stats(uid, mc_nick)
 
-        # Синхронизируем привилегии Игра -> Discord на всех серверах, где есть участник
         if uid.isdigit():
             for guild in bot.guilds:
                 member = guild.get_member(int(uid))
@@ -278,12 +278,11 @@ async def on_ready():
     background_sync_loop.change_interval(minutes=interval)
     if not background_sync_loop.is_running():
         background_sync_loop.start()
-    print(f"Бот {bot.user} запущен! Гибридная синхронизация активна.", flush=True)
+    print(f"Бот {bot.user} запущен! Привязка на '/', остальные команды на '!'", flush=True)
 
 
 @bot.event
 async def on_member_update(before: discord.Member, after: discord.Member):
-    """Реагирует ТОЛЬКО на изменение ролей из списка discord_to_mc (исключает конфликты)."""
     if before.roles == after.roles:
         return
 
@@ -331,7 +330,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
     """Интерактивная справка по всем командам и инструкция по привязке аккаунта."""
     topic_clean = topic.lower().lstrip("!/") if topic else None
 
-    if topic_clean in ("привязка", "link", "verify", "аккаунт", "гайд"):
+    if topic_clean in ("привязка", "link", "verify", "unlink", "аккаунт", "гайд"):
         embed = discord.Embed(
             title="🔗 Как привязать аккаунт Minecraft и зачем это нужно",
             description=(
@@ -357,8 +356,8 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
             name="Шаг 3. Подтвердите код",
             value=(
                 "Посмотрите 6-значный код в чате игры и введите в Discord:\n"
-                "`/verify 123456` *(скрыто)* или `!verify 123456`\n"
-                "*(Код действует 5 минут. Чтобы отвязать аккаунт позже, используйте `!unlink`)*."
+                "`/verify 123456` *(скрытая команда, действует 5 минут)*.\n"
+                "Чтобы отвязать аккаунт позже, используйте `/unlink`."
             ),
             inline=False,
         )
@@ -386,11 +385,6 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
             "🏆 Команда `!top` (она же `!топ`)",
             "Английский вариант команды `!топ`.\n\n"
             "**Варианты:** `!top kills`, `!top deaths`, `!top kd`, `!top time`",
-        ),
-        "unlink": (
-            "🔓 Команда `!unlink` (алиас: `!отвязать`)",
-            "Отвязывает ваш ник Minecraft от аккаунта Discord. При этом синхронизируемые роли и привилегии снимаются, а профиль убирается из топа.\n\n"
-            "**Использование:** `!unlink`",
         ),
         "настройки": (
             "⚙️ Админ-команда `!настройки` (алиас: `!config`)",
@@ -427,8 +421,8 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
         value=(
             "• `!хелп привязка` — **подробная инструкция, как привязать ник и зачем это нужно**\n"
             "• `/link <Ник>` — запросить код подтверждения в игру *(видно только вам)*\n"
-            "• `/verify <Код>` (или `!verify <Код>`) — подтвердить привязку кодом из игры\n"
-            "• `!unlink` — отвязать аккаунт Minecraft"
+            "• `/verify <Код>` — подтвердить привязку кодом из игры *(видно только вам)*\n"
+            "• `/unlink` — отвязать аккаунт Minecraft *(видно только вам)*"
         ),
         inline=False,
     )
@@ -453,37 +447,7 @@ async def custom_help(ctx: commands.Context, *, topic: str = None):
     await ctx.reply(embed=embed, mention_author=False)
 
 
-# ==================== СКРЫТАЯ ПРИВЯЗКА ЧЕРЕЗ СЛЭШ (/link и /verify) ====================
-
-async def process_verify_logic(user: discord.User | discord.Member, code: str) -> tuple[bool, str]:
-    """Общая логика проверки кода для /verify и !verify."""
-    user_id = str(user.id)
-    pending = pending_links.get(user_id)
-
-    if not pending:
-        return False, "❌ Вы не запрашивали код. Сначала используйте команду `/link Ваш_Ник` (подробнее: `!хелп привязка`)."
-
-    if time.time() > pending["expires"]:
-        del pending_links[user_id]
-        return False, "⌛ Время действия кода истекло (5 минут). Запросите новый через `/link`."
-
-    if code.strip() != pending["code"]:
-        return False, "❌ Неверный код! Проверьте сообщение в чате Minecraft."
-
-    nickname = pending["nick"]
-    del pending_links[user_id]
-
-    links = load_json(LINKS_FILE, {})
-    links[user_id] = nickname
-    save_json(LINKS_FILE, links)
-
-    if isinstance(user, discord.Member):
-        sync_discord_to_mc(user, nickname)
-        await sync_mc_to_discord(user, nickname)
-    fetch_and_cache_stats(user_id, nickname)
-
-    return True, f"✅ Аккаунт **`{nickname}`** успешно подтвержден и привязан! Ваши роли и привилегии синхронизированы."
-
+# ==================== СКРЫТАЯ ПРИВЯЗКА ТОЛЬКО ЧЕРЕЗ СЛЭШ (/link, /verify, /unlink) ====================
 
 @bot.tree.command(name="link", description="Шаг 1: Запросить код подтверждения в игру (видно только вам)")
 @app_commands.describe(nickname="Ваш точный ник на сервере Minecraft (вы должны быть в сети)")
@@ -527,7 +491,7 @@ async def slash_link_account(interaction: discord.Interaction, nickname: str):
 
     await interaction.followup.send(
         f"📩 Код подтверждения отправлен вам в личный чат на сервере (**`{nickname}`**).\n"
-        f"Чтобы завершить привязку, введите `/verify <код>` или `!verify <код>` (действует 5 минут).",
+        f"Чтобы завершить привязку, введите команду `/verify {code}` (действует 5 минут).",
         ephemeral=True,
     )
 
@@ -536,45 +500,77 @@ async def slash_link_account(interaction: discord.Interaction, nickname: str):
 @app_commands.describe(code="6-значный код, который пришел вам в игре")
 async def slash_verify_account(interaction: discord.Interaction, code: str):
     await interaction.response.defer(ephemeral=True)
-    _, msg = await process_verify_logic(interaction.user, code)
-    await interaction.followup.send(msg, ephemeral=True)
 
+    user_id = str(interaction.user.id)
+    pending = pending_links.get(user_id)
 
-@bot.command(name="verify", aliases=["код", "подтвердить"])
-async def prefix_verify_account(ctx: commands.Context, code: str):
-    """Текстовый дубль подтверждения кода (!verify <код>)."""
-    async with ctx.typing():
-        _, msg = await process_verify_logic(ctx.author, code)
-    await ctx.reply(msg, mention_author=False)
+    if not pending:
+        await interaction.followup.send(
+            "❌ Вы не запрашивали код. Сначала используйте команду `/link Ваш_Ник` (подробнее: `!хелп привязка`).",
+            ephemeral=True,
+        )
+        return
 
+    if time.time() > pending["expires"]:
+        del pending_links[user_id]
+        await interaction.followup.send(
+            "⌛ Время действия кода истекло (5 минут). Запросите новый через `/link`.",
+            ephemeral=True,
+        )
+        return
 
-@bot.command(name="unlink", aliases=["отвязать"])
-async def unlink_account(ctx: commands.Context):
-    """Отвязать аккаунт Minecraft от вашего Discord."""
+    if code.strip() != pending["code"]:
+        await interaction.followup.send(
+            "❌ Неверный код! Проверьте сообщение в чате Minecraft.",
+            ephemeral=True,
+        )
+        return
+
+    nickname = pending["nick"]
+    del pending_links[user_id]
+
     links = load_json(LINKS_FILE, {})
-    user_id = str(ctx.author.id)
+    links[user_id] = nickname
+    save_json(LINKS_FILE, links)
+
+    if isinstance(interaction.user, discord.Member):
+        sync_discord_to_mc(interaction.user, nickname)
+        await sync_mc_to_discord(interaction.user, nickname)
+    fetch_and_cache_stats(user_id, nickname)
+
+    await interaction.followup.send(
+        f"✅ Аккаунт **`{nickname}`** успешно подтвержден и привязан! Ваши роли и привилегии синхронизированы.",
+        ephemeral=True,
+    )
+
+
+@bot.tree.command(name="unlink", description="Отвязать аккаунт Minecraft от вашего Discord (видно только вам)")
+async def slash_unlink_account(interaction: discord.Interaction):
+    await interaction.response.defer(ephemeral=True)
+
+    links = load_json(LINKS_FILE, {})
+    user_id = str(interaction.user.id)
     mc_nick = links.pop(user_id, None)
 
     if not mc_nick:
-        await ctx.reply(
+        await interaction.followup.send(
             "❌ К вашему Discord не привязан ни один аккаунт Minecraft.",
-            mention_author=False,
+            ephemeral=True,
         )
         return
 
     save_json(LINKS_FILE, links)
-    async with ctx.typing():
-        member = ctx.author if isinstance(ctx.author, discord.Member) else None
-        await cleanup_on_unlink(member, mc_nick)
+    member = interaction.user if isinstance(interaction.user, discord.Member) else None
+    await cleanup_on_unlink(member, mc_nick)
 
     cache = load_json(STATS_CACHE_FILE, {})
     if user_id in cache:
         del cache[user_id]
         save_json(STATS_CACHE_FILE, cache)
 
-    await ctx.reply(
+    await interaction.followup.send(
         f"🔓 Ник **`{mc_nick}`** отвязан от вашего аккаунта. Синхронизируемые роли и группы сняты.",
-        mention_author=False,
+        ephemeral=True,
     )
 
 
@@ -608,7 +604,6 @@ async def my_profile(ctx: commands.Context, member: discord.Member = None):
         return
 
     async with ctx.typing():
-        # Заодно актуализируем роли Игра -> Discord при запросе профиля
         if isinstance(target, discord.Member):
             await sync_mc_to_discord(target, mc_nick)
 
