@@ -29,12 +29,13 @@ CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 DEFAULT_CONFIG = {
     # 1. ИГРА -> DISCORD: группы LuckPerms, которые выдают/снимают роль в Discord (главный источник — сервер MC)
     "mc_to_discord": {
-        "vip": "111111111111111111",
-        "premium": "222222222222222222",
+        "vip": "1586184637611511888",
+        "premium": "1586287627185954828",
+        "legend": "1586287684731666544"
     },
     # 2. DISCORD -> ИГРА: роли Discord (например, бустер/медиа), которые выдают группу в LuckPerms
     "discord_to_mc": {
-        "333333333333333333": "booster",
+        "1586288636175847495": "vip+",
     },
     "excluded_top": [],
     "sync_interval_minutes": 5,
