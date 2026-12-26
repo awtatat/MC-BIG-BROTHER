@@ -29,12 +29,13 @@ CONFIG_FILE = os.path.join(DATA_DIR, "config.json")
 DEFAULT_CONFIG = {
     # 1. ИГРА -> DISCORD: группы LuckPerms, которые выдают/снимают роль в Discord (главный источник — сервер MC)
     "mc_to_discord": {
-        "vip": "111111111111111111",
-        "premium": "222222222222222222",
+        "vip": "1586184637611511888",
+        "premium": "1586287627185954828",
+        "legend": "1586287684731666544"
     },
     # 2. DISCORD -> ИГРА: роли Discord (например, бустер/медиа), которые выдают группу в LuckPerms
     "discord_to_mc": {
-        "333333333333333333": "booster",
+        "1586288636175847495": "vip+",
     },
     "excluded_top": [],
     "sync_interval_minutes": 5,
@@ -104,8 +105,11 @@ def get_papi_value(nickname: str, placeholder: str) -> str | None:
     return clean_resp
 
 
-def send_mc_code(nickname: str, code: str) -> bool:
-    """Отправляет игроку личный код подтверждения в чат игры через /tellraw."""
+def send_mc_code(nickname: str, code: str) -> tuple[bool, str]:
+    """
+    Отправляет игроку личный код подтверждения в чат игры через /tellraw.
+    Возвращает (успех, сырой_ответ_сервера).
+    """
     tellraw_json = json.dumps(
         [
             {"text": "\n[Discord] ", "color": "blue", "bold": True},
@@ -119,10 +123,12 @@ def send_mc_code(nickname: str, code: str) -> bool:
     )
     ok, resp = send_rcon(f"tellraw {nickname} {tellraw_json}")
     if not ok:
-        return False
+        return False, "RCON connection failed"
 
-    # На Paper/Spigot успешный tellraw возвращает пустую строку "", а ошибка содержит текст вроде "No player was found"
-    resp_lower = resp.lower()
+    # Убираем цветовые коды (§c и т.д.) перед проверкой ответа
+    clean_resp = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
+    resp_lower = clean_resp.lower()
+
     error_markers = (
         "no player was found",
         "no entity was found",
@@ -132,8 +138,9 @@ def send_mc_code(nickname: str, code: str) -> bool:
         "неизвестная команда",
     )
     if any(marker in resp_lower for marker in error_markers):
-        return False
-    return True
+        return False, clean_resp
+
+    return True, clean_resp
 
 
 def sync_discord_to_mc(member: discord.Member, mc_nick: str):
@@ -473,12 +480,13 @@ async def slash_link_account(interaction: discord.Interaction, nickname: str):
             return
 
     code = str(random.randint(100000, 999999))
-    is_sent = send_mc_code(nickname, code)
+    is_sent, raw_resp = send_mc_code(nickname, code)
 
     if not is_sent:
         await interaction.followup.send(
             f"❌ Игрок **`{nickname}`** сейчас не в сети (или RCON недоступен)!\n"
-            f"Зайдите на сервер Minecraft и повторите команду `/link {nickname}`.",
+            f"Зайдите на сервер Minecraft и повторите команду `/link {nickname}`.\n"
+            f"*(Ответ сервера: `{raw_resp or 'пусто'}`)*",
             ephemeral=True,
         )
         return
