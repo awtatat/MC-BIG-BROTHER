@@ -3,12 +3,13 @@ import json
 import os
 import random
 import re
+import socket
+import struct
 import time
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
-from mcrcon import MCRcon
 
 load_dotenv()
 
@@ -40,6 +41,71 @@ intents.message_content = True
 bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 
 
+# ==================== АСИНХРОННЫЙ RCON-КЛИЕНТ (БЕЗ SIGNAL) ====================
+
+class AsyncRCON:
+    """Асинхронный RCON-клиент на asyncio.open_connection без использования signal.alarm."""
+
+    def __init__(self, host: str, password: str, port: int = 25575, timeout: float = 10.0):
+        self.host = host
+        self.password = password
+        self.port = port
+        self.timeout = timeout
+        self.reader: asyncio.StreamReader | None = None
+        self.writer: asyncio.StreamWriter | None = None
+        self._req_id = 0
+
+    async def __aenter__(self):
+        self.reader, self.writer = await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            timeout=self.timeout,
+        )
+        await self._authenticate()
+        return self
+
+    async def __aexit__(self, exc_type, exc_val, exc_tb):
+        if self.writer:
+            try:
+                self.writer.close()
+                await self.writer.wait_closed()
+            except Exception:
+                pass
+
+    def _next_id(self) -> int:
+        self._req_id = (self._req_id % 100000) + 1
+        return self._req_id
+
+    async def _send_packet(self, pkt_type: int, payload: str) -> tuple[int, int, str]:
+        assert self.writer is not None and self.reader is not None
+        req_id = self._next_id()
+        data = payload.encode("utf-8")
+        length = 4 + 4 + len(data) + 2
+        packet = struct.pack("<iii", length, req_id, pkt_type) + data + b"\x00\x00"
+        self.writer.write(packet)
+        await asyncio.wait_for(self.writer.drain(), timeout=self.timeout)
+        return await self._read_packet()
+
+    async def _read_packet(self) -> tuple[int, int, str]:
+        assert self.reader is not None
+        header = await asyncio.wait_for(self.reader.readexactly(4), timeout=self.timeout)
+        (length,) = struct.unpack("<i", header)
+        body = await asyncio.wait_for(self.reader.readexactly(length), timeout=self.timeout)
+        req_id, pkt_type = struct.unpack("<ii", body[:8])
+        payload = body[8:-2].decode("utf-8", errors="replace")
+        return req_id, pkt_type, payload
+
+    async def _authenticate(self):
+        req_id, _, _ = await self._send_packet(3, self.password)
+        if req_id == -1:
+            raise ConnectionRefusedError("Неверный пароль RCON (RCON_PASSWORD)!")
+
+    async def command(self, cmd: str) -> str:
+        _, _, payload = await self._send_packet(2, cmd)
+        return payload
+
+
+# ==================== РАБОТА С JSON-ФАЙЛАМИ ====================
+
 def load_json(filepath: str, default):
     if os.path.exists(filepath):
         try:
@@ -64,9 +130,11 @@ def get_config() -> dict:
     return cfg
 
 
-def parse_papi_on_conn(mcr: MCRcon, nickname: str, placeholder: str) -> str | None:
+# ==================== RCON И СИНХРОНИЗАЦИЯ ====================
+
+async def parse_papi_on_conn(rcon: AsyncRCON, nickname: str, placeholder: str) -> str | None:
     try:
-        resp = mcr.command(f"papi parse {nickname} {placeholder}")
+        resp = await rcon.command(f"papi parse {nickname} {placeholder}")
         clean = re.sub(r"§[0-9a-fk-or]", "", resp).strip()
         if not clean or clean.startswith("%") or "not found" in clean.lower() or "unknown command" in clean.lower():
             return None
@@ -76,7 +144,7 @@ def parse_papi_on_conn(mcr: MCRcon, nickname: str, placeholder: str) -> str | No
         return None
 
 
-def fetch_player_stats_on_conn(mcr: MCRcon, user_id: str, mc_nick: str, cache: dict) -> dict:
+async def fetch_player_stats_on_conn(rcon: AsyncRCON, user_id: str, mc_nick: str, cache: dict) -> dict:
     user_stats = cache.get(
         user_id,
         {
@@ -89,10 +157,10 @@ def fetch_player_stats_on_conn(mcr: MCRcon, user_id: str, mc_nick: str, cache: d
     )
     user_stats["nick"] = mc_nick
 
-    kills_raw = parse_papi_on_conn(mcr, mc_nick, "%statistic_player_kills%")
-    deaths_raw = parse_papi_on_conn(mcr, mc_nick, "%statistic_deaths%")
-    seconds_raw = parse_papi_on_conn(mcr, mc_nick, "%statistic_seconds_played%")
-    rank_raw = parse_papi_on_conn(mcr, mc_nick, "%luckperms_primary_group_name%")
+    kills_raw = await parse_papi_on_conn(rcon, mc_nick, "%statistic_player_kills%")
+    deaths_raw = await parse_papi_on_conn(rcon, mc_nick, "%statistic_deaths%")
+    seconds_raw = await parse_papi_on_conn(rcon, mc_nick, "%statistic_seconds_played%")
+    rank_raw = await parse_papi_on_conn(rcon, mc_nick, "%luckperms_primary_group_name%")
 
     if kills_raw is not None:
         digits = re.sub(r"\D", "", kills_raw)
@@ -116,24 +184,24 @@ def fetch_player_stats_on_conn(mcr: MCRcon, user_id: str, mc_nick: str, cache: d
     return user_stats
 
 
-def sync_single_user_rcon(user_id: str, mc_nick: str, member_role_ids: set[int], cfg: dict) -> dict:
+async def sync_single_user_rcon(user_id: str, mc_nick: str, member_role_ids: set[int], cfg: dict) -> dict:
     cache = load_json(STATS_CACHE_FILE, {})
     mc_groups_state = {}
 
     try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            user_stats = fetch_player_stats_on_conn(mcr, user_id, mc_nick, cache)
+        async with AsyncRCON(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as rcon:
+            user_stats = await fetch_player_stats_on_conn(rcon, user_id, mc_nick, cache)
             save_json(STATS_CACHE_FILE, cache)
 
             for role_id_str, lp_group in cfg.get("discord_to_mc", {}).items():
                 role_id = int(role_id_str)
                 if role_id in member_role_ids:
-                    mcr.command(f"lp user {mc_nick} parent add {lp_group}")
+                    await rcon.command(f"lp user {mc_nick} parent add {lp_group}")
                 else:
-                    mcr.command(f"lp user {mc_nick} parent remove {lp_group}")
+                    await rcon.command(f"lp user {mc_nick} parent remove {lp_group}")
 
             for lp_group in cfg.get("mc_to_discord", {}).keys():
-                res = parse_papi_on_conn(mcr, mc_nick, f"%luckperms_in_group_{lp_group}%")
+                res = await parse_papi_on_conn(rcon, mc_nick, f"%luckperms_in_group_{lp_group}%")
                 if res is not None:
                     mc_groups_state[lp_group] = res.lower() in ("yes", "true", "да")
     except Exception as e:
@@ -146,7 +214,7 @@ def sync_single_user_rcon(user_id: str, mc_nick: str, member_role_ids: set[int],
     return {"stats": user_stats, "mc_groups": mc_groups_state}
 
 
-def rcon_batch_sync_all(members_map: dict[str, set[int]], cfg: dict) -> dict[str, dict[str, bool]]:
+async def rcon_batch_sync_all(members_map: dict[str, set[int]], cfg: dict) -> dict[str, dict[str, bool]]:
     links = load_json(LINKS_FILE, {})
     if not links:
         return {}
@@ -158,24 +226,24 @@ def rcon_batch_sync_all(members_map: dict[str, set[int]], cfg: dict) -> dict[str
     all_groups_states = {}
 
     try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
+        async with AsyncRCON(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as rcon:
             for uid, mc_nick in links.items():
                 try:
                     if uid not in excluded_ids:
-                        fetch_player_stats_on_conn(mcr, uid, mc_nick, cache)
+                        await fetch_player_stats_on_conn(rcon, uid, mc_nick, cache)
 
                     if uid in members_map:
                         role_ids = members_map[uid]
                         for role_id_str, lp_group in discord_to_mc.items():
                             if int(role_id_str) in role_ids:
-                                mcr.command(f"lp user {mc_nick} parent add {lp_group}")
+                                await rcon.command(f"lp user {mc_nick} parent add {lp_group}")
                             else:
-                                mcr.command(f"lp user {mc_nick} parent remove {lp_group}")
+                                await rcon.command(f"lp user {mc_nick} parent remove {lp_group}")
 
                         if mc_to_discord:
                             g_state = {}
                             for lp_group in mc_to_discord.keys():
-                                res = parse_papi_on_conn(mcr, mc_nick, f"%luckperms_in_group_{lp_group}%")
+                                res = await parse_papi_on_conn(rcon, mc_nick, f"%luckperms_in_group_{lp_group}%")
                                 if res is not None:
                                     g_state[lp_group] = res.lower() in ("yes", "true", "да")
                             all_groups_states[uid] = g_state
@@ -190,7 +258,7 @@ def rcon_batch_sync_all(members_map: dict[str, set[int]], cfg: dict) -> dict[str
     return all_groups_states
 
 
-def rcon_send_code(nickname: str, code: str) -> tuple[bool, str]:
+async def rcon_send_code(nickname: str, code: str) -> tuple[bool, str]:
     tellraw_json = json.dumps(
         [
             {"text": "\n[Discord] ", "color": "blue", "bold": True},
@@ -203,8 +271,8 @@ def rcon_send_code(nickname: str, code: str) -> tuple[bool, str]:
         ensure_ascii=False,
     )
     try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            resp = mcr.command(f"tellraw {nickname} {tellraw_json}")
+        async with AsyncRCON(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as rcon:
+            resp = await rcon.command(f"tellraw {nickname} {tellraw_json}")
             low = resp.lower()
             if "no player was found" in low or "не найден" in low or "unknown" in low:
                 return False, resp
@@ -214,22 +282,22 @@ def rcon_send_code(nickname: str, code: str) -> tuple[bool, str]:
         return False, str(e)
 
 
-def rcon_cleanup_groups(mc_nick: str, groups: list[str]):
+async def rcon_cleanup_groups(mc_nick: str, groups: list[str]):
     if not groups:
         return
     try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
+        async with AsyncRCON(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as rcon:
             for g in groups:
-                mcr.command(f"lp user {mc_nick} parent remove {g}")
+                await rcon.command(f"lp user {mc_nick} parent remove {g}")
     except Exception as e:
         print(f"[RCON Ошибка] Снятие групп с {mc_nick}: {e}", flush=True)
 
 
-def rcon_update_single_group(mc_nick: str, lp_group: str, add: bool):
+async def rcon_update_single_group(mc_nick: str, lp_group: str, add: bool):
     action = "add" if add else "remove"
     try:
-        with MCRcon(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as mcr:
-            mcr.command(f"lp user {mc_nick} parent {action} {lp_group}")
+        async with AsyncRCON(RCON_HOST, RCON_PASSWORD, port=RCON_PORT) as rcon:
+            await rcon.command(f"lp user {mc_nick} parent {action} {lp_group}")
     except Exception as e:
         print(f"[RCON Ошибка] {action} {lp_group} для {mc_nick}: {e}", flush=True)
 
@@ -279,7 +347,7 @@ async def background_sync_loop():
                 members_by_id[uid] = member
                 members_roles_map[uid] = {r.id for r in member.roles}
 
-    all_groups_states = await asyncio.to_thread(rcon_batch_sync_all, members_roles_map, cfg)
+    all_groups_states = await rcon_batch_sync_all(members_roles_map, cfg)
 
     for uid, g_state in all_groups_states.items():
         member = members_by_id.get(uid)
@@ -322,7 +390,7 @@ async def slash_link(interaction: discord.Interaction, nickname: str):
             return
 
     code = str(random.randint(100000, 999999))
-    is_sent, server_resp = await asyncio.to_thread(rcon_send_code, nickname, code)
+    is_sent, server_resp = await rcon_send_code(nickname, code)
 
     if not is_sent:
         resp_info = f"\n*(Ответ сервера: `{server_resp}`)*" if server_resp else ""
@@ -384,7 +452,7 @@ async def slash_verify(interaction: discord.Interaction, code: str):
 
     cfg = get_config()
     role_ids = {r.id for r in interaction.user.roles} if isinstance(interaction.user, discord.Member) else set()
-    sync_res = await asyncio.to_thread(sync_single_user_rcon, user_id, nickname, role_ids, cfg)
+    sync_res = await sync_single_user_rcon(user_id, nickname, role_ids, cfg)
 
     if isinstance(interaction.user, discord.Member):
         await apply_discord_roles_from_mc(interaction.user, sync_res["mc_groups"], cfg)
@@ -418,7 +486,7 @@ async def slash_unlink(interaction: discord.Interaction):
 
     cfg = get_config()
     groups_to_remove = list(cfg.get("discord_to_mc", {}).values())
-    await asyncio.to_thread(rcon_cleanup_groups, mc_nick, groups_to_remove)
+    await rcon_cleanup_groups(mc_nick, groups_to_remove)
 
     if isinstance(interaction.user, discord.Member):
         for role_id in cfg.get("mc_to_discord", {}).values():
@@ -456,9 +524,9 @@ async def on_member_update(before: discord.Member, after: discord.Member):
     for role_id_str, lp_group in discord_to_mc.items():
         role_id = int(role_id_str)
         if role_id not in before_ids and role_id in after_ids:
-            await asyncio.to_thread(rcon_update_single_group, mc_nick, lp_group, True)
+            await rcon_update_single_group(mc_nick, lp_group, True)
         elif role_id in before_ids and role_id not in after_ids:
-            await asyncio.to_thread(rcon_update_single_group, mc_nick, lp_group, False)
+            await rcon_update_single_group(mc_nick, lp_group, False)
 
 
 @bot.command(name="я", aliases=["Я", "z", "Z", "me"])
@@ -478,7 +546,7 @@ async def my_profile(ctx: commands.Context):
     async with ctx.typing():
         cfg = get_config()
         role_ids = {r.id for r in target.roles} if isinstance(target, discord.Member) else set()
-        sync_res = await asyncio.to_thread(sync_single_user_rcon, user_id, mc_nick, role_ids, cfg)
+        sync_res = await sync_single_user_rcon(user_id, mc_nick, role_ids, cfg)
 
         if isinstance(target, discord.Member):
             await apply_discord_roles_from_mc(target, sync_res["mc_groups"], cfg)
@@ -549,7 +617,7 @@ async def leaderboard(ctx: commands.Context, category: str = "убийства")
             if m:
                 members_roles_map[uid] = {r.id for r in m.roles}
 
-    await asyncio.to_thread(rcon_batch_sync_all, members_roles_map, cfg)
+    await rcon_batch_sync_all(members_roles_map, cfg)
     cache = load_json(STATS_CACHE_FILE, {})
 
     players_data = []
